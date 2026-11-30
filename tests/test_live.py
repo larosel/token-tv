@@ -5,17 +5,52 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
 
 from token_tv.usage import normalize_claude, normalize_codex, normalize_grok
-from token_tv.sources import fetch_account, load_config, grok_identity, scoped_env
+from token_tv.sources import fetch_account, load_config, grok_identity, scoped_env, exe
 from token_tv.state import UsageStore
 from token_tv.display import render_page, pages, overview_rows, primary_window
 
 
 class LiveTests(unittest.TestCase):
+    def test_codex_usage_reads_identity_without_forcing_token_refresh(self):
+        account = {'key': 'a', 'alias': 'A', 'provider': 'codex',
+                   'source_home': '/unused', 'email': 'expected@example.com'}
+        for email, expected_status in [('expected@example.com', 'ok'), ('other@example.com', 'identity_mismatch')]:
+            with self.subTest(email=email), patch('token_tv.sources.Path.is_file', return_value=True), \
+                 patch('token_tv.sources.RPC') as factory:
+                rpc = factory.return_value
+
+                def reply(method, params=None):
+                    if method == 'account/read':
+                        return {'account': None if params.get('refreshToken') else
+                                {'type': 'chatgpt', 'email': email}}
+                    return {'rateLimits': {'primary': {'usedPercent': 65, 'windowDurationMins': 10080}}}
+
+                rpc.call.side_effect = reply
+                row = fetch_account(account)
+                self.assertEqual(row['status'], expected_status)
+                rpc.call.assert_any_call('account/read', {'refreshToken': False})
+                if expected_status == 'ok':
+                    self.assertEqual(row['windows'][0]['used_percent'], 65)
+                else:
+                    self.assertEqual(row['windows'], [])
+                rpc.close.assert_called_once()
+
+    def test_codex_is_rediscovered_after_updater_removes_old_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / 'OpenAI/Codex/bin/new-version/codex.exe'
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'')
+            with patch('token_tv.sources.shutil.which', return_value=None), \
+                 patch('token_tv.sources.os', SimpleNamespace(name='nt', environ={'LOCALAPPDATA': directory})):
+                self.assertEqual(exe('codex'), str(binary))
+                self.assertEqual(exe('claude'), 'claude')
+
     def test_provider_cli_environment_does_not_inherit_other_authentication(self):
         with patch.dict("os.environ", {"OPENAI_API_KEY": "DO-NOT-INHERIT", "GROK_OAUTH_TOKEN": "DO-NOT-INHERIT", "CLAUDE_CODE_OAUTH_TOKEN": "DO-NOT-INHERIT"}):
             for provider, variable in (("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME"), ("grok", "GROK_HOME")):

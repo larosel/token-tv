@@ -11,6 +11,7 @@ import threading
 import time
 import unicodedata
 from pathlib import Path
+from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
@@ -24,7 +25,16 @@ AUTH_WORDS = ("auth", "login", "sign in", "token")
 
 def exe(name):
     """Full path of a CLI. On Windows npm installs `claude`/`codex` as .cmd shims that a bare name can't start."""
-    return shutil.which(name) or name
+    found = shutil.which(name)
+    if found:
+        return found
+    # 앱 업데이트가 이전 버전 폴더를 삭제하면 실행 중인 서버의 PATH가 낡을 수 있습니다.
+    if name == 'codex' and os.name == 'nt' and os.environ.get('LOCALAPPDATA'):
+        root = Path(os.environ['LOCALAPPDATA']) / 'OpenAI/Codex/bin'
+        candidates = [path for path in root.glob('*/codex.exe') if path.is_file()]
+        if candidates:
+            return str(max(candidates, key=lambda path: path.stat().st_mtime))
+    return name
 
 
 class SourceError(Exception):
@@ -235,7 +245,7 @@ def codex_payload(account):
         rpc.call("initialize", {"clientInfo": {"name": "token_tv", "title": "TokenTV", "version": "0.1.0"}, "capabilities": {}})
         rpc.process.stdin.write('{"method":"initialized","params":{}}\n')
         rpc.process.stdin.flush()
-        identity = rpc.call("account/read", {"refreshToken": True}).get("account") or {}
+        identity = rpc.call("account/read", {"refreshToken": False}).get("account") or {}
         if identity.get("type") != "chatgpt":
             raise SourceError("auth_required")
         if not identity_matches(account["email"], identity.get("email")):
@@ -432,8 +442,16 @@ def fetch_account(account):
     except HTTPError as error:
         row["status"] = {401: "auth_required", 403: "auth_required", 429: "rate_limited"}.get(error.code, "error")
         row["error_code"] = "http_" + str(error.code)
+        if error.code == 429 and error.headers:
+            retry = error.headers.get('Retry-After', '')
+            try:
+                row['retry_after_seconds'] = int(retry) if retry.isdecimal() else max(0, parsedate_to_datetime(retry).timestamp() - time.time())
+            except (ValueError, TypeError, OverflowError):
+                pass
     except FileNotFoundError:
-        row["status"] = "auth_required"
+        row["status"] = "error" if account['provider'] == 'codex' else "auth_required"
+        if account['provider'] == 'codex':
+            row['error_code'] = 'cli_unavailable'
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         row["status"] = "error"
         row["error_code"] = "source_unavailable"

@@ -8,9 +8,13 @@ from token_tv.sources import fetch_account
 
 
 class UsageStore:
-    def __init__(self, accounts, fetch=fetch_account):
+    def __init__(self, accounts, fetch=fetch_account, clock=time.monotonic):
         self.accounts = accounts
         self.fetch = fetch
+        self.clock = clock
+        self.next_fetch = {}
+        self.rate_failures = {}
+        self.limited = set()
         self.lock = threading.Lock()
         self.updated_at = 0
         self.rows = {a["key"]: {"key": a["key"], "alias": a["alias"], "provider": a["provider"],
@@ -18,11 +22,30 @@ class UsageStore:
                                "identity_verified": False, "source": "mini"}
                      for a in accounts}
 
+    def _fetch_due(self, account):
+        key = account['key']
+        if self.clock() < self.next_fetch.get(key, 0):
+            return None
+        row = self.fetch(account)
+        if row.get('error_code') == 'http_429' or row['status'] == 'rate_limited':
+            failures = self.rate_failures.get(key, 0) + 1
+            self.rate_failures[key] = failures
+            self.limited.add(key)
+            delay = max(min(300, 60 * 2 ** min(failures - 1, 3)), row.get('retry_after_seconds', 0))
+        else:
+            self.rate_failures.pop(key, None)
+            # 제한을 경험한 Claude는 성공 직후 다시 10초 호출로 돌아가 반복 제한을 유발하지 않습니다.
+            delay = 60 if key in self.limited and account['provider'] == 'claude' else 0
+        self.next_fetch[key] = self.clock() + delay
+        return row
+
     def refresh(self):
         with ThreadPoolExecutor(max_workers=min(4, len(self.accounts))) as executor:
-            rows = list(executor.map(self.fetch, self.accounts))
+            rows = list(executor.map(self._fetch_due, self.accounts))
         with self.lock:
             for row in rows:
+                if row is None:
+                    continue
                 previous = self.rows[row["key"]]
                 if row["status"] in ("ok", "quota_unavailable"):
                     row["last_success_at"] = row["fetched_at"]

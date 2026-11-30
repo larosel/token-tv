@@ -15,6 +15,8 @@ from token_tv.display import STYLES, render_page
 from token_tv.web_assets import HTML, ASSETS, asset
 from token_tv.sources import load_config
 from token_tv.state import UsageStore
+from token_tv.hook_activity import HookActivityStore
+from token_tv.hook_client import EVENTS
 
 
 def write_json(path, data):
@@ -26,6 +28,68 @@ def write_json(path, data):
     temporary.replace(path)
 
 
+class UsageSchedule:
+    """작업 상태와 한도 리셋 시각에 따라 사용량 조회를 예약합니다."""
+
+    def __init__(self, clock=time.time, monotonic=time.monotonic):
+        self.clock = clock
+        self.monotonic = monotonic
+        self.last_refresh = None
+        self.handled_resets = set()
+
+    @staticmethod
+    def interval(activity):
+        return 60
+
+    @staticmethod
+    def resets(snapshot):
+        return {(key, window['label'], window['resets_at'])
+                for key, row in snapshot['accounts'].items() for window in row['windows']
+                if isinstance(window.get('resets_at'), (int, float)) and window['resets_at'] > 0}
+
+    def reason(self, snapshot, activity):
+        if self.last_refresh is None:
+            return 'startup'
+        if any(reset[2] <= self.clock() for reset in self.resets(snapshot) - self.handled_resets):
+            return 'quota_reset'
+        if self.monotonic() >= self.last_refresh + self.interval(activity):
+            return 'periodic'
+        return None
+
+    def completed(self, snapshot, activity, started_at):
+        self.last_refresh = self.monotonic()
+        # 응답이 같은 만료 시각을 유지하더라도 다음 정기 조회까지 기다립니다.
+        self.handled_resets = {reset for reset in self.resets(snapshot) if reset[2] <= started_at}
+
+    def delay(self, snapshot, activity):
+        if self.reason(snapshot, activity):
+            return 0
+        periodic = max(0, self.last_refresh + self.interval(activity) - self.monotonic())
+        resets = [max(0, reset[2] - self.clock()) for reset in self.resets(snapshot) - self.handled_resets]
+        return min([periodic, *resets])
+
+
+class ActivitySchedule:
+    """사용량 조회와 독립적으로 로컬 세션 생존·상태 확인만 예약합니다."""
+
+    def __init__(self, monotonic=time.monotonic):
+        self.monotonic = monotonic
+        self.last_refresh = None
+
+    @staticmethod
+    def interval(activity):
+        return 10 if any(value.get('state') == 'working' or value.get('counts', {}).get('working', 0) > 0
+                         for value in activity.values()) else 60
+
+    def delay(self, activity):
+        if self.last_refresh is None:
+            return 0
+        return max(0, self.last_refresh + self.interval(activity) - self.monotonic())
+
+    def completed(self):
+        self.last_refresh = self.monotonic()
+
+
 class DisplayPreferences:
     def __init__(self, config_path, config):
         self.path = Path(config_path)
@@ -35,6 +99,7 @@ class DisplayPreferences:
         self.status = 'queued' if config.get('device_url') else 'preview_only'
         self.lock = threading.Lock()
         self.changed = threading.Event()
+        self.activity_changed = threading.Event()
 
     def snapshot(self):
         with self.lock:
@@ -59,7 +124,7 @@ class DisplayPreferences:
             self.status = ('queued' if style != self.style else 'ok' if success else 'error')
 
 
-def handler(store, preferences=None):
+def handler(store, preferences=None, activity=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             return
@@ -68,6 +133,8 @@ def handler(store, preferences=None):
             url = urlparse(self.path)
             path = url.path
             snapshot = store.snapshot()
+            if activity:
+                snapshot['activity'] = activity.snapshot()
             display = preferences.snapshot() if preferences else {'style': 'pixel', 'status': 'preview_only', 'styles': list(STYLES)}
             snapshot['display'] = display
             content_type = "application/json; charset=utf-8"
@@ -90,7 +157,12 @@ def handler(store, preferences=None):
             elif path == '/themes':
                 body = json.dumps(theme_payload()).encode()
             elif path == '/display':
-                body = json.dumps(display).encode()
+                body = json.dumps(dict(display, activity={provider: value['state']
+                                  for provider, value in snapshot.get('activity', {}).items()})).encode()
+            elif path == '/activity':
+                body = json.dumps(snapshot.get('activity', {})).encode()
+            elif path == '/activity/sessions' and activity:
+                body = json.dumps(activity.diagnostics()).encode()
             elif path == "/health":
                 body = json.dumps({"status": "ok", "updated_at": snapshot["updated_at"]}).encode()
             else:
@@ -108,6 +180,45 @@ def handler(store, preferences=None):
             self.wfile.write(body)
 
         def do_POST(self):
+            if urlparse(self.path).path == '/activity/event':
+                if not activity or not hasattr(activity, 'apply') or self.headers.get('Origin'):
+                    self.send_error(403)
+                    return
+                try:
+                    length = int(self.headers.get('Content-Length', '0'))
+                    if not 0 < length <= 8192 or self.headers.get('Content-Type') != 'application/json':
+                        raise ValueError('Invalid event')
+                    data = json.loads(self.rfile.read(length))
+                    allowed = {'provider', 'session_id', 'event', 'agent_id', 'turn_id', 'tool_name',
+                               'notification_type', 'call_id', 'question_count', 'question_pending', 'answered_items', 'pid'}
+                    if not isinstance(data, dict) or set(data) - allowed or data.get('provider') not in ('claude', 'codex'):
+                        raise ValueError('Invalid event')
+                    if data.get('event') not in EVENTS or not isinstance(data.get('session_id'), str):
+                        raise ValueError('Invalid event')
+                    for key in ('session_id', 'agent_id', 'turn_id', 'tool_name', 'notification_type', 'call_id'):
+                        if key in data and (not isinstance(data[key], str) or not 0 < len(data[key]) <= 256):
+                            raise ValueError('Invalid event')
+                    if 'question_count' in data and (type(data['question_count']) is not int or not 1 <= data['question_count'] <= 16):
+                        raise ValueError('Invalid event')
+                    if 'pid' in data and (type(data['pid']) is not int or data['pid'] <= 0):
+                        raise ValueError('Invalid event')
+                    if 'answered_items' in data:
+                        if not isinstance(data['answered_items'], list) or len(data['answered_items']) > 16:
+                            raise ValueError('Invalid event')
+                        for answer in data['answered_items']:
+                            if not isinstance(answer, dict) or set(answer) != {'call_id', 'index'}:
+                                raise ValueError('Invalid event')
+                            if not isinstance(answer['call_id'], str) or type(answer['index']) is not int:
+                                raise ValueError('Invalid event')
+                    changed = activity.apply(data)
+                    if changed and preferences:
+                        preferences.changed.set()
+                        preferences.activity_changed.set()
+                except (ValueError, TypeError, KeyError):
+                    self.send_error(400)
+                    return
+                self.reply(200, b'{}')
+                return
             if urlparse(self.path).path != '/display/style':
                 self.send_error(404)
                 return
@@ -136,6 +247,19 @@ def handler(store, preferences=None):
     return Handler
 
 
+def publish_changes(changed, stopping, publish):
+    """훅·조회 완료 이벤트로만 화면을 전송하고 진행 중의 조회를 기다리지 않습니다."""
+    while not stopping.is_set():
+        changed.wait()
+        changed.clear()
+        if stopping.is_set():
+            break
+        try:
+            publish()
+        except Exception:
+            print('TokenTV display failed; retained previous frame.', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="TokenTV live account display")
     parser.add_argument("--config", required=True, help="Credential-free account metadata")
@@ -159,18 +283,18 @@ def main():
         print("Original display selection restored.")
         return
     store = UsageStore(config["accounts"])
+    activity = HookActivityStore()
     preferences = DisplayPreferences(args.config, config)
-    interval = max(60, int(config.get("poll_seconds", 300)))
+    schedule = UsageSchedule()
     stopping = threading.Event()
     original = None
     active_file = None
     last_upload = None
 
-    def cycle(refresh=True):
+    def cycle():
         nonlocal original, active_file, last_upload
-        if refresh:
-            store.refresh()
         snapshot = store.snapshot()
+        snapshot['activity'] = activity.snapshot()
         style = preferences.snapshot()['style']
         if not args.once and device:
             receipts = []
@@ -204,29 +328,53 @@ def main():
             write_json(args.output, snapshot)
 
     if args.once:
+        store.refresh()
         cycle()
         if not args.output:
             print(json.dumps(store.snapshot(), ensure_ascii=False, separators=(",", ":")))
         return
 
     def poll():
-        next_refresh = 0
         while not stopping.is_set():
-            preferences.changed.clear()
-            refresh = time.monotonic() >= next_refresh
+            preferences.activity_changed.clear()
+            current_activity = activity.snapshot()
+            reason = schedule.reason(store.snapshot(), current_activity)
+            started_at = time.time()
             try:
-                cycle(refresh)
+                if reason:
+                    store.refresh()
             except Exception:
                 # Never serialize exception text, which may include auth material.
                 print("TokenTV poll failed; retained previous snapshot.", flush=True)
-            if refresh:
-                next_refresh = time.monotonic() + interval
-            preferences.changed.wait(max(0, next_refresh - time.monotonic()))
+            if reason:
+                schedule.completed(store.snapshot(), current_activity, started_at)
+                preferences.changed.set()
+                print(f'TokenTV usage poll ({reason}); interval {schedule.interval(current_activity)}s.', flush=True)
+            stopping.wait(schedule.delay(store.snapshot(), activity.snapshot()))
+
+    def check_activity():
+        checks = ActivitySchedule()
+        while not stopping.is_set():
+            preferences.activity_changed.clear()
+            if checks.delay(activity.snapshot()) == 0:
+                try:
+                    if activity.refresh():
+                        preferences.changed.set()
+                except Exception:
+                    print('TokenTV activity check failed; retained previous state.', flush=True)
+                checks.completed()
+                print(f'TokenTV activity check; interval {checks.interval(activity.snapshot())}s.', flush=True)
+            preferences.activity_changed.wait(checks.delay(activity.snapshot()))
 
     thread = threading.Thread(target=poll, daemon=True)
+    activity_thread = threading.Thread(target=check_activity, daemon=True)
+    publisher = threading.Thread(target=publish_changes,
+                                 args=(preferences.changed, stopping, cycle), daemon=True)
+    publisher.start()
+    activity_thread.start()
     thread.start()
     try:
-        with ThreadingHTTPServer((args.host, args.port), handler(store, preferences)) as server:
+        with ThreadingHTTPServer((args.host, args.port), handler(store, preferences, activity)) as server:
             print(f"TokenTV live listening at http://{args.host}:{args.port}", flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
@@ -234,7 +382,10 @@ def main():
     finally:
         stopping.set()
         preferences.changed.set()
+        preferences.activity_changed.set()
         thread.join(timeout=2)
+        activity_thread.join(timeout=2)
+        publisher.join(timeout=2)
 
 
 if __name__ == "__main__":

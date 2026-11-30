@@ -5,6 +5,7 @@ bundled web fonts, gauges keep ten 10% cells, and each used-quota band is drawn 
 a two-tone gradient from its start colour to its tip (tokens.css lvl-*-2 → lvl-*).
 """
 import functools
+import io
 import math
 import random
 from pathlib import Path
@@ -229,6 +230,22 @@ def clock_mark(cv, center, r, color, width=1):
     cv.draw.line((x, y - r * 0.55, x, y, x + r * 0.45, y + r * 0.25), fill=color, width=width)
 
 
+def neon_clock(cv, center, accent):
+    """빛의 색은 유지하고 투명도만 퍼뜨려 작은 GIF에서도 선명한 후광을 만듭니다."""
+    mask = Image.new('L', (39, 39))
+    draw = ImageDraw.Draw(mask)
+    draw.ellipse((10, 10, 28, 28), outline=255, width=4)
+    draw.line((19, 14, 19, 19, 23, 21), fill=255, width=2)
+    position = (round(center[0]) - 19, round(center[1]) - 19)
+    for blur, strength in ((5, .8), (2, .65)):
+        halo = Image.new('RGBA', mask.size, rgb(accent) + (0,))
+        halo.putalpha(mask.filter(ImageFilter.GaussianBlur(blur)).point(lambda alpha: min(255, round(alpha * strength))))
+        cv.base.alpha_composite(halo, position)
+    x, y = center
+    cv.draw.ellipse((x - 8, y - 8, x + 8, y + 8), fill='#100e1a')
+    clock_mark(cv, center, 9, mix(accent, '#ffffff', .35), width=2)
+
+
 def gauge(cv, box, used, colors, *, gap=3, shape='rect', radius=2, skew=0, track=(255, 255, 255, 30),
           empty=(255, 255, 255, 70), stale=False, split=None, glow=False, shade=False, stepped=False):
     """Ten 10% cells; the filled length samples one start→tip gradient of the band."""
@@ -339,14 +356,45 @@ def render_digital(snapshot):
     return cv.finish(blur=2)
 
 
-def render_neon(snapshot):
+SPINNER_COLORS = tuple(mix('#0b2639', '#43dfff', (i + 1) / 10) if i < 10
+                       else mix('#43dfff', '#ffffff', (i - 9) / 2) for i in range(12))
+
+
+def working_mark(draw, center, phase):
+    """밝은 선단이 회전하는 굵은 로딩 링을 그립니다."""
+    x, y = center
+    draw.ellipse((x - 11, y - 11, x + 11, y + 11), fill='#050916')
+    for segment, color in enumerate(SPINNER_COLORS):
+        angle = (phase + segment) * 30
+        draw.arc((x - 10, y - 10, x + 10, y + 10), angle, angle + 23, fill=color, width=3)
+
+
+def activity_mark(cv, center, state, phase=0):
+    """캐릭터 아래에 글자 설명 없이 작업 상태를 표시합니다."""
+    if state == 'idle':
+        return
+    if state == 'working':
+        if phase is not None:
+            working_mark(cv.draw, center, phase)
+        return
+    color = '#ff4166' if state == 'waiting' else '#778294'
+    x, y = center
+    radius = 10 if state == 'waiting' else 8
+    cv.draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill='#080810', outline=color, width=2)
+    if state == 'waiting':
+        cv.text((x, y), '?', face('oxanium.woff2', 18, 800), color, anchor='mm')
+    else:
+        cv.draw.line((x - 3, y, x + 3, y), fill=color, width=2)
+
+
+def render_neon(snapshot, *, rows=None, reset_size=17, bot_size=26, activity_phase=0):
     """Neon tubes: a bright core line over a wide halo; the number glows in the provider colour."""
     cv = Canvas('#04030a')
     for y in range(4, SIZE, 8):
         for x in range(4, SIZE, 8):
             cv.back.point((x, y), fill='#0e0b1c')
     orb, ox = (lambda s, w=700: face('orbitron.ttf', s, w)), (lambda s, w=800: face('oxanium.woff2', s, w))
-    rows = overview_rows(snapshot)
+    rows = overview_rows(snapshot) if rows is None else rows
     for index, row in enumerate(rows):
         y = ROWS[index] + row_shift(len(rows), ROWS[1] - ROWS[0])
         a, a2 = ACCENT['neon'][row['provider']]
@@ -356,21 +404,29 @@ def render_neon(snapshot):
         cv.glow.rounded_rectangle(box, radius=12, outline=rgb(a) + (255,), width=3)
         cv.draw.rounded_rectangle(box, radius=12, outline=mix(a, '#ffffff', .45), width=1)
         # Neon: each row is already lit in its provider colour, so the bot takes that same colour with a halo.
-        place_bot(cv.ink, bot_sprite(row['provider'], 26, 26, mix(a, '#ffffff', .35)), (12, y + 9, 26, 26))
-        place_bot(cv.bloom, bot_sprite(row['provider'], 26, 26, a), (12, y + 9, 26, 26))
+        place_bot(cv.ink, bot_sprite(row['provider'], bot_size, bot_size, mix(a, '#ffffff', .35)), (12, y + 9, 26, bot_size))
+        place_bot(cv.bloom, bot_sprite(row['provider'], bot_size, bot_size, a), (12, y + 9, 26, bot_size))
+        if row.get('activity'):
+            activity_mark(cv, (25, y + 45), row['activity'], activity_phase)
         cv.text((46, y + 9), account_label(row), orb(11), '#ffffff')
         cv.text((228, y + 9), period + (' OLD' if old else ''), orb(10), '#ff5d8f' if old else mix(a, '#ffffff', .2),
                 glow=rgb(a) + (160,), anchor='ra')
         number = number_text(used)
         cv.text((45, y + 22), number, ox(33), '#ffffff')
         cv.glow.text((45, y + 22), number, font=ox(33), fill=rgb(a) + (255,), stroke_width=2, stroke_fill=rgb(a) + (255,))
+        number_end = 45 + cv.draw.textlength(number, font=ox(33))
         if used is not None:
-            x = 45 + cv.draw.textlength(number, font=ox(33)) + 2
+            x = number_end + 2
             cv.text((x, y + 36), '%', ox(16, 700), mix(a, '#ffffff', .6))
-        cv.text((228, y + 31), reset, ox(17, 700), '#ffffff', glow=rgb(a) + (170,), anchor='ra')
-        ring = 228 - cv.draw.textlength(reset, font=ox(17, 700)) - 12
-        clock_mark(cv, (ring, y + 40), 7, mix(a, '#ffffff', .3), 1)
-        cv.glow.ellipse((ring - 8, y + 32, ring + 8, y + 48), outline=rgb(a) + (220,), width=2)
+            number_end = x + cv.draw.textlength('%', font=ox(16, 700))
+        reset_font = ox(reset_size, 700)
+        reset_y = y + 31 - (reset_size - 17) // 2
+        cv.text((228, reset_y), reset, reset_font, '#ffffff', glow=rgb(a) + (170,), anchor='ra')
+        ring = 228 - cv.draw.textlength(reset, font=reset_font) - 12
+        # 긴 리셋 시간과 사용량이 겹치지 않을 때만 시계 아이콘을 표시합니다.
+        if ring - 8 >= number_end + 6:
+            clock_mark(cv, (ring, y + 40), 7, mix(a, '#ffffff', .3), 1)
+            cv.glow.ellipse((ring - 8, y + 32, ring + 8, y + 48), outline=rgb(a) + (220,), width=2)
         gauge(cv, (14, y + 59, 226, y + 66), used, band('neon', used or 0), gap=3, shape='round', radius=3,
               track='#15122a', empty='#4a4170', stale=old, glow=True)
     return cv.finish(blur=3)
@@ -537,4 +593,160 @@ def render_gameboy(data):
 
 
 
-RENDERERS = {'digital': render_digital, 'neon': render_neon, 'retro': render_retro, 'hud': render_hud, 'gameboy': render_gameboy}
+def quota_rows(snapshot):
+    """같은 계정의 Claude 5시간·주간과 Codex 주간 한도를 각각 선택합니다."""
+    accounts = {row['provider']: row for row in overview_rows(snapshot)}
+    rows = []
+    for provider, label, title in (
+        ('claude', '5H', 'CLAUDE 5H'),
+        ('claude', 'WEEK', 'CLAUDE WEEK'),
+        ('codex', 'WEEK', 'CODEX WEEK'),
+    ):
+        account = accounts.get(provider, {'provider': provider, 'status': 'auth_required', 'windows': []})
+        value = next((value for value in account['windows'] if value['label'] == label), None)
+        activity = snapshot.get('activity', {}).get(provider, {}).get('state') if label != 'WEEK' or provider != 'claude' else None
+        row = dict(account, alias=title, windows=[value] if value is not None else [], activity=activity)
+        if value is None and row['status'] == 'ok':
+            row['status'] = 'quota_unavailable'
+        rows.append(row)
+    return rows
+
+
+CYBER_CARDS = ((4, 134), (146, 90))
+
+
+def quota_cards(snapshot):
+    """Claude의 두 한도를 같은 계정의 한 카드로 묶고 Codex는 주간만 선택합니다."""
+    accounts = {row['provider']: row for row in overview_rows(snapshot)}
+    cards = []
+    for provider, labels in (('claude', ('5H', 'WEEK')), ('codex', ('WEEK',))):
+        account = accounts.get(provider, {'provider': provider, 'status': 'auth_required', 'windows': []})
+        windows = [(label, next((w for w in account['windows'] if w['label'] == label), None)) for label in labels]
+        cards.append(dict(account, alias=provider.upper(), quota_windows=windows,
+                          activity=snapshot.get('activity', {}).get(provider, {}).get('state')))
+    return cards
+
+
+def cyber_panel(cv, box, accent, tip):
+    """검은 유리 패널과 그라데이션 네온 테두리를 그립니다."""
+    x0, y0, x1, y1 = box
+    width, height = x1 - x0 + 1, y1 - y0 + 1
+    mask = Image.new('L', (width, height))
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, width - 1, height - 1), radius=14, fill=255)
+    panel = Image.new('RGBA', (width, height))
+    draw = ImageDraw.Draw(panel)
+    for yy in range(height):
+        color = mix('#0d0c19', accent, .10 * (1 - yy / height))
+        draw.line((0, yy, width, yy), fill=color + (255,))
+    cv.base.paste(panel, (x0, y0), mask)
+    border = Image.new('L', (width, height))
+    ImageDraw.Draw(border).rounded_rectangle((0, 0, width - 1, height - 1), radius=14, outline=255, width=1)
+    rim = Image.new('RGBA', (width, height))
+    rim_draw = ImageDraw.Draw(rim)
+    for xx in range(width):
+        color = mix(accent, tip, xx / (width - 1))
+        rim_draw.line((xx, 0, xx, height), fill=color + (255,))
+    cv.ink.paste(rim, (x0, y0), border)
+    halo = Image.new('L', (width, height))
+    ImageDraw.Draw(halo).rounded_rectangle((0, 0, width - 1, height - 1), radius=14, outline=255, width=5)
+    cv.bloom.paste(rim, (x0, y0), halo)
+
+
+def cyber_meter(cv, box, remaining, old):
+    """남은 비율만큼 채우고 남은 양이 적을수록 경고색으로 표시합니다."""
+    x0, y0, x1, y1 = box
+    width, height = x1 - x0 + 1, y1 - y0 + 1
+    cv.draw.rounded_rectangle(box, radius=height // 2, fill='#191628', outline='#221e35')
+    if remaining is None:
+        for xx in range(x0 + 2, x1, 7):
+            cv.draw.line((xx, y0 + height // 2, xx + 2, y0 + height // 2), fill='#6e6684')
+        return
+    filled = round(width * remaining / 100)
+    if not filled:
+        return
+    mask = Image.new('L', (width, height))
+    md = ImageDraw.Draw(mask)
+    md.rounded_rectangle((0, 0, max(1, filled - 1), height - 1), radius=height // 2, fill=255)
+    start, tip = band('neon', 100 - remaining)
+    strip = Image.new('RGBA', (width, height))
+    sd = ImageDraw.Draw(strip)
+    for xx in range(filled):
+        sd.line((xx, 0, xx, height), fill=mix(start, mix(tip, '#ffffff', .22), xx / max(1, filled - 1)) + (255,))
+    if old:
+        for xx in range(-height, filled, 6):
+            md.line((xx, height, xx + height, 0), fill=0, width=2)
+    cv.bloom.paste(strip, (x0, y0), mask)
+    cv.ink.paste(strip, (x0, y0), mask)
+
+
+def render_quota_windows(snapshot, *, activity_phase=0):
+    """웹 Neon Cyberpunk의 로고·유리 카드·연속 게이지를 두 카드로 구성합니다."""
+    cv = Canvas('#06050e')
+    for yy in range(0, SIZE, 12):
+        for xx in range(0, SIZE, 12):
+            cv.back.point((xx, yy), fill='#181020')
+    orb = lambda size: face('orbitron.ttf', size, 700)
+    ox = lambda size: face('oxanium.woff2', size, 700)
+    for card, (top, height) in zip(quota_cards(snapshot), CYBER_CARDS):
+        provider = card['provider']
+        accent, tip = ('#ff962a', '#ffcc3b') if provider == 'claude' else ('#24dbef', '#4c7dff')
+        cyber_panel(cv, (5, top, 234, top + height - 1), accent, tip)
+        well = (13, top + 9, 44, top + 40)
+        # 배경은 빛보다 아래에 둬 로고 주변의 글로우가 가려지지 않게 합니다.
+        cv.back.rounded_rectangle(well, radius=9, fill=mix('#111021', accent, .12))
+        cv.draw.rounded_rectangle(well, radius=9, outline=mix(accent, '#ffffff', .25))
+        cv.glow.rounded_rectangle(well, radius=9, outline=rgb(accent) + (255,), width=3)
+        cv.ink.alpha_composite(glyph(provider, 21, mix(accent, '#ffffff', .22)), (18, top + 14))
+        cv.bloom.alpha_composite(glyph(provider, 21, accent, stroke=3), (18, top + 14))
+        cv.text((54, top + 10), provider.upper(), orb(15), '#ffffff')
+        if card['status'] != 'ok':
+            status = 'OLD' if any(value for _, value in card['quota_windows']) else STATUS.get(card['status'], 'NO DATA')
+            cv.text((191, top + 31), status, ox(8), '#ffb973', anchor='ra')
+        if card.get('activity'):
+            activity_mark(cv, (217, top + 21), card['activity'], activity_phase)
+        for index, (label, value) in enumerate(card['quota_windows']):
+            y = top + (47 + index * 41 if provider == 'claude' else 43)
+            row = dict(card, windows=[value] if value is not None else [])
+            used, _, old, reset = reading(row)
+            remaining = None if used is None else 100 - used
+            cv.text((14, y + 9), '5H' if label == '5H' else 'WK', ox(11), '#b5afc9')
+            number = number_text(remaining)
+            cv.text((44, y - 6), number, ox(28), '#ffffff', glow=rgb(accent) + (200,))
+            number_end = 44 + cv.draw.textlength(number, font=ox(28))
+            if used is not None:
+                cv.text((number_end + 1, y + 8), '%', ox(15), '#ffffff')
+                number_end += 1 + cv.draw.textlength('%', font=ox(15))
+            reset_font = ox(24)
+            cv.text((228, y + 1), reset, reset_font, '#ffffff', glow=rgb(accent) + (140,), anchor='ra')
+            ring = 228 - cv.draw.textlength(reset, font=reset_font) - 14
+            if ring - 12 >= number_end + 7:
+                # 실제 글자 경계의 중앙에 시계를 맞추고 숫자와 같은 네온 빛을 더합니다.
+                bounds = reset_font.getbbox(reset, anchor='ra')
+                center_y = y + 1 + (bounds[1] + bounds[3]) / 2
+                neon_clock(cv, (ring, center_y), accent)
+            cyber_meter(cv, (14, y + 29, 225, y + 35), remaining, old)
+    return cv.finish(blur=2)
+
+
+def render_quota_gif(snapshot):
+    """숫자와 배경은 고정하고 working 상태의 링만 반복해서 움직입니다."""
+    base = render_quota_windows(snapshot, activity_phase=None)
+    centers = [(217, top + 21) for card, (top, _) in zip(quota_cards(snapshot), CYBER_CARDS)
+               if card['activity'] == 'working']
+    reference = base.quantize(colors=244, dither=Image.Dither.NONE)
+    reference.putpalette(reference.getpalette()[:244 * 3] + [value for color in SPINNER_COLORS for value in color])
+    frames = []
+    for phase in range(12):
+        image = base.copy()
+        draw = ImageDraw.Draw(image)
+        for center in centers:
+            working_mark(draw, center, phase)
+        frames.append(image.quantize(palette=reference, dither=Image.Dither.NONE))
+    buffer = io.BytesIO()
+    frames[0].save(buffer, format='GIF', save_all=True, append_images=frames[1:],
+                   duration=80, loop=0, disposal=1, optimize=False)
+    return buffer.getvalue()
+
+
+RENDERERS = {'digital': render_digital, 'neon': render_neon, 'retro': render_retro, 'hud': render_hud,
+             'gameboy': render_gameboy, 'quota-windows': render_quota_windows}

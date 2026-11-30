@@ -50,10 +50,10 @@
         <div class="footer-meta">
           <span id="foot-reporting">— reporting</span>
           <span id="updated">Waiting for data</span>
-          <span>Refreshes every 5 min</span>
+          <span>Refreshes every 1 min</span>
           <span class="signal" id="signal" data-strength="0" aria-hidden="true"><i></i><i></i><i></i></span>
         </div>
-        <div class="legend" aria-label="Used quota levels"><span class="section-label">Used quota</span><span><i data-level="low"></i>0–49%</span><span><i data-level="medium"></i>50–79%</span><span><i data-level="high"></i>80–89%</span><span><i data-level="critical"></i>90–100%</span></div>
+        <div class="legend" aria-label="Remaining quota levels"><span class="section-label">Remaining quota</span><span><i data-level="low"></i>&gt;50%</span><span><i data-level="medium"></i>&gt;20–50%</span><span><i data-level="high"></i>&gt;10–20%</span><span><i data-level="critical"></i>0–10%</span></div>
       </footer>
     </main>
     <aside id="clock-panel" class="clock-panel" aria-label="Physical clock" hidden>
@@ -73,7 +73,7 @@
     <p class="gallery-links"><a href="https://github.com/click6067-ship-it/token-tv/blob/main/docs/clock-faces.md">Make a face</a> · <a href="https://github.com/click6067-ship-it/token-tv/issues/new?template=share_a_face.md">Share a face</a></p>
     <p class="quiet">No clock needed to make one: it renders from sample data. With a clock, your own face shows up here as Local and can be applied.</p>
   </section>
-  <details class="help"><summary>How to read this display</summary><p>Percentages show <strong>used quota</strong>. The main gauge shows the selected account’s highest reported window; other windows open below it. Timers belong to that same window. A previous value is marked OLD and is not a current reading.</p><p>Grok CLI budget is a billing limit, not the Grok web conversation limit. If a provider does not report quota, it stays unknown. Laptop-linked accounts need the laptop online.</p></details>
+  <details class="help"><summary>How to read this display</summary><p>Percentages and gauges show <strong>remaining quota</strong>: 100% minus used quota. The main gauge shows the selected account’s window with the least quota remaining; other windows open below it. Timers belong to that same window. A previous value is marked OLD and is not a current reading.</p><p>Grok CLI budget is a billing limit, not the Grok web conversation limit. If a provider does not report quota, it stays unknown. Laptop-linked accounts need the laptop online.</p></details>
 </div>
 </body>
 </html>
